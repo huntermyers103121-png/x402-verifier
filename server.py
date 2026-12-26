@@ -23,7 +23,9 @@ Render -> Environment (secrets there only, never in chat or the repo):
                           payTo on file; set explicitly to override)
     CDP_API_KEY_ID        CDP API key id
     CDP_API_KEY_SECRET    EC PEM or base64 Ed25519 secret
-    FACILITATOR_URL       https://api.cdp.coinbase.com/platform/v2/x402
+    FACILITATOR_URL       https://facilitator.payai.network (default; no API key
+                          for ordinary exact payments. Coinbase CDP also
+                          supported: set its URL + CDP_API_KEY_ID/SECRET)
     X402_NETWORK          eip155:8453 (Base) or eip155:84532 (Base Sepolia)
     PRICE_ATOMIC          500000 = $0.50 USDC (confirmed price)
     DB_PATH               point at a Render persistent disk if you have one;
@@ -52,6 +54,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -67,7 +70,7 @@ _KNOWN_USDC = {
 USDC_ASSET = os.getenv("USDC_ASSET", _KNOWN_USDC.get(NETWORK, "")).strip()
 PRICE_ATOMIC = os.getenv("PRICE_ATOMIC", "500000").strip()  # 500000 = $0.50
 FACILITATOR_URL = os.getenv(
-    "FACILITATOR_URL", "https://api.cdp.coinbase.com/platform/v2/x402"
+    "FACILITATOR_URL", "https://facilitator.payai.network"
 ).strip().rstrip("/")
 CDP_API_KEY_ID = os.getenv("CDP_API_KEY_ID", "").strip()
 CDP_API_KEY_SECRET = os.getenv("CDP_API_KEY_SECRET", "").strip()
@@ -529,9 +532,99 @@ def service_info(request: Request):
             ],
         },
         "config_error": config_error(),
+        "facilitator_host": urlparse(FACILITATOR_URL).hostname,
+        "facilitator_configured": FACILITATOR_URL.startswith("https://"),
         "cdp_credentials_configured": bool(CDP_API_KEY_ID and CDP_API_KEY_SECRET),
     }
 
+
+PAY_PAGE_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LedgerProof — one $0.50 test payment</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:24px;background:#0b0f14;color:#e8eef4}
+h1{font-size:22px} p{line-height:1.5;color:#b9c6d2} code{word-break:break-all;color:#9fd3ff}
+button{width:100%;padding:18px;font-size:18px;font-weight:700;border:0;border-radius:14px;background:#2f7cf6;color:#fff}
+button:disabled{background:#3a4654;color:#93a3b3}
+#log{white-space:pre-wrap;word-break:break-word;background:#121a23;border:1px solid #243140;border-radius:14px;padding:16px;margin-top:18px;font-size:14px;line-height:1.55}
+.warn{color:#ffd27d}.ok{color:#7ee2a0}.err{color:#ff9a9a}
+</style></head><body>
+<h1>One $0.50 test payment</h1>
+<p>Open this page inside your wallet app's browser (MetaMask), with your <b>funded buyer wallet</b> selected — not the receiving wallet. It pays exactly <b>0.50 USDC on Base</b> to<br><code>0xFc005cd87526Cf0EB058F64eCB4E8c37E7c10e55</code><br>for one LedgerProof verification call. Your key never leaves your phone; you approve the signature in your wallet.</p>
+<p class="warn">Tap once only. If anything errors or times out, do not tap again — screenshot the result box and send it to Remy to reconcile first.</p>
+<button id="go">Connect wallet &amp; pay $0.50</button>
+<div id="log">Ready.</div>
+<script>
+const EXPECTED={scheme:"exact",network:"eip155:8453",amount:"500000",
+ asset:"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+ payTo:"0xFc005cd87526Cf0EB058F64eCB4E8c37E7c10e55"};
+const BODY={batch_id:"seed-phone-"+Math.floor(Date.now()/1000),currency:"USD",
+ entries:[{account:"cash",side:"debit",amount:"0.50"},
+          {account:"revenue",side:"credit",amount:"0.50"}]};
+const logEl=document.getElementById("log"),btn=document.getElementById("go");
+function log(m,cls){logEl.innerHTML+=(cls?'\\n<span class="'+cls+'">'+m+"</span>":"\\n"+m);}
+function fail(m){log("STOP: "+m,"err");log("Nothing more was sent. Do not tap again; send this screen to Remy.");}
+btn.onclick=async()=>{
+ btn.disabled=true; logEl.textContent="Starting…";
+ try{
+  if(!window.ethereum){fail("No wallet found. Open this page inside the MetaMask app browser.");return;}
+  const accts=await ethereum.request({method:"eth_requestAccounts"});
+  const from=accts[0]; log("Buyer wallet: "+from);
+  if(from.toLowerCase()===EXPECTED.payTo.toLowerCase()){fail("This is the receiving wallet. Switch to your funded buyer wallet, reload, and try once.");btn.disabled=false;return;}
+  try{await ethereum.request({method:"wallet_switchEthereumChain",params:[{chainId:"0x2105"}]});}
+  catch(e){fail("Could not switch to Base network: "+(e.message||e));btn.disabled=false;return;}
+  // balance check
+  const data="0x70a08231"+from.slice(2).toLowerCase().padStart(64,"0");
+  const balHex=await ethereum.request({method:"eth_call",params:[{to:EXPECTED.asset,data:data},"latest"]});
+  const bal=BigInt(balHex); log("Buyer USDC balance: "+(Number(bal)/1e6).toFixed(6));
+  if(bal<500000n){fail("Buyer needs at least 0.50 USDC on Base.");btn.disabled=false;return;}
+  // get 402 challenge
+  const r1=await fetch("/v1/verify-ledger",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(BODY)});
+  const offer=await r1.json();
+  if(r1.status!==402){fail("Expected 402 challenge, got "+r1.status+": "+JSON.stringify(offer).slice(0,300));return;}
+  const acc=offer.accepts[0];
+  for(const k of Object.keys(EXPECTED)){
+    const got=acc[k]||"",ok=(k==="asset"||k==="payTo")?got.toLowerCase()===EXPECTED[k].toLowerCase():got===EXPECTED[k];
+    if(!ok){fail("Challenge "+k+"="+got+", expected "+EXPECTED[k]+". $0 moved.");return;}
+  }
+  log("Challenge OK: $0.50 USDC on Base to "+acc.payTo+" | bazaar: "+!!(offer.extensions&&offer.extensions.bazaar),"ok");
+  const now=Math.floor(Date.now()/1000);
+  const nonce="0x"+[...crypto.getRandomValues(new Uint8Array(32))].map(b=>b.toString(16).padStart(2,"0")).join("");
+  const auth={from:from,to:acc.payTo,value:"500000",validAfter:String(now-60),validBefore:String(now+300),nonce:nonce};
+  const typed={types:{EIP712Domain:[{name:"name",type:"string"},{name:"version",type:"string"},{name:"chainId",type:"uint256"},{name:"verifyingContract",type:"address"}],
+    TransferWithAuthorization:[{name:"from",type:"address"},{name:"to",type:"address"},{name:"value",type:"uint256"},{name:"validAfter",type:"uint256"},{name:"validBefore",type:"uint256"},{name:"nonce",type:"bytes32"}]},
+    primaryType:"TransferWithAuthorization",
+    domain:{name:acc.extra.name,version:acc.extra.version,chainId:8453,verifyingContract:EXPECTED.asset},
+    message:auth};
+  log("Approve the signature in your wallet…");
+  const sig=await ethereum.request({method:"eth_signTypedData_v4",params:[from,JSON.stringify(typed)]});
+  const payload={x402Version:2,resource:offer.resource,accepted:acc,extensions:offer.extensions||{},
+    payload:{signature:sig,authorization:auth}};
+  log("Signed. Sending paid call (one attempt only)…");
+  let r2;
+  try{
+    r2=await fetch("/v1/verify-ledger",{method:"POST",
+      headers:{"Content-Type":"application/json","PAYMENT-SIGNATURE":btoa(JSON.stringify(payload))},
+      body:JSON.stringify(BODY)});
+  }catch(e){fail("Network error after signing — settlement is UNCERTAIN, not failed. "+(e.message||e));return;}
+  const text=await r2.text();
+  log("Paid call HTTP "+r2.status+": "+text.slice(0,600), r2.status===200?"ok":"err");
+  const pr=r2.headers.get("PAYMENT-RESPONSE")||r2.headers.get("payment-response");
+  if(pr){try{const receipt=JSON.parse(atob(pr));log("Receipt: "+JSON.stringify(receipt,null,2),"ok");
+    const tx=receipt.transaction||receipt.txHash;
+    if(tx)log("Tx: https://basescan.org/tx/"+tx,"ok");}catch(e){log("Receipt header present but unparsable: "+pr);}}
+  if(r2.status===200)log("SUCCESS — screenshot this and send it to Remy.","ok");
+  else log("Not settled as far as this response shows. Do NOT tap again; send this screen to Remy.","warn");
+ }catch(e){fail((e&&e.message)||String(e));}
+};
+</script></body></html>"""
+
+
+
+@app.get("/pay", response_class=HTMLResponse)
+def pay_page():
+    return PAY_PAGE_HTML
 
 @app.get("/health")
 def health():
@@ -542,6 +635,8 @@ def health():
         "network": NETWORK,
         "price_atomic_usdc": PRICE_ATOMIC,
         "pay_to_configured": _ADDRESS_RE.match(PAY_TO) is not None,
+        "facilitator_host": urlparse(FACILITATOR_URL).hostname,
+        "facilitator_configured": FACILITATOR_URL.startswith("https://"),
         "cdp_credentials_configured": bool(CDP_API_KEY_ID and CDP_API_KEY_SECRET),
     }
 
