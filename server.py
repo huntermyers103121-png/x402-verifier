@@ -227,3 +227,28 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+    FACILITATOR_BEARER_TOKEN = os.getenv("FACILITATOR_BEARER_TOKEN", "").strip()
+        headers = {"Content-Type": "application/json"}
+    if FACILITATOR_BEARER_TOKEN:
+        headers["Authorization"] = f"Bearer {FACILITATOR_BEARER_TOKEN}"
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        verify_res = await client.post(
+            f"{FACILITATOR_URL}/verify", json=facilitator_body, headers=headers
+        )
+        if verify_res.status_code != 200 or not verify_res.json().get("isValid"):
+            return JSONResponse(
+                status_code=402,
+                content={"error": "Payment verification failed", "details": verify_res.text},
+            )
+
+        settle_res = await client.post(
+            f"{FACILITATOR_URL}/settle", json=facilitator_body, headers=headers
+        )
+        if settle_res.status_code != 200 or not settle_res.json().get("success"):
+            return JSONResponse(
+                status_code=402,
+                content={"error": "Settlement failed", "details": settle_res.text},
+            )
+
+        settlement = settle_res.json()
