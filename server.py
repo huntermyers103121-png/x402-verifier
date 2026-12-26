@@ -1,34 +1,109 @@
+"""
+Deterministic Double-Entry Verifier (x402) — patched Dec 26, 2026.
+
+Changes from the pasted version:
+  * Removed the trailing static-bearer fragment after uvicorn.run() — it was
+    an IndentationError, so that file could not import at all.
+  * CDP auth is per-request JWT minting (CDP tokens expire in 120s and are
+    bound to one method+host+path; a stored FACILITATOR_BEARER_TOKEN cannot
+    work). Auto-detects EC P-256 PEM (ES256) vs base64 Ed25519 (EdDSA).
+  * Fail-closed config: invalid/placeholder PAY_TO, network/asset mismatch,
+    or a non-positive PRICE_ATOMIC -> 503, never a payment offer.
+  * Idempotency is bound to the request body (same payment + different
+    entries -> 409), replay returns the original receipt, and the paid path
+    is serialized so concurrent duplicates cannot both settle.
+  * Facilitator 401 -> 502 (our config error, not a payer 402); settle
+    timeout -> 503 settlement_unknown (freeze, reconcile, never blind-retry);
+    success without a tx hash or with amount/network mismatch -> 502
+    settlement_unconfirmed, nothing credited as settled.
+  * Decimal('NaN')/Infinity amounts -> 400 instead of an uncaught 500.
+
+Render -> Environment (secrets there only, never in chat or the repo):
+    PAY_TO_ADDRESS        receiving wallet (defaults to Hunter's MetaMask
+                          payTo on file; set explicitly to override)
+    CDP_API_KEY_ID        CDP API key id
+    CDP_API_KEY_SECRET    EC PEM or base64 Ed25519 secret
+    FACILITATOR_URL       https://api.cdp.coinbase.com/platform/v2/x402
+    X402_NETWORK          eip155:8453 (Base) or eip155:84532 (Base Sepolia)
+    PRICE_ATOMIC          500000 = $0.50 USDC (confirmed price)
+    DB_PATH               point at a Render persistent disk if you have one;
+                          the default file is wiped on redeploy (the on-chain
+                          EIP-3009 nonce still prevents a second settlement)
+Delete FACILITATOR_BEARER_TOKEN if it was set; it is not used.
+requirements.txt must include: fastapi, uvicorn, httpx, pydantic, cryptography
+"""
+
+import asyncio
 import base64
 import hashlib
 import json
 import os
+import re
+import secrets
 import sqlite3
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import List
+from urllib.parse import urlparse
 
 import httpx
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 # --- CONFIG (Set these in Render -> Environment) ---
-PAY_TO = os.getenv("PAY_TO_ADDRESS", "0xYourCommercialBaseWalletAddressHere")
-NETWORK = os.getenv("X402_NETWORK", "eip155:8453")  # eip155:8453 (Base Mainnet) or eip155:84532 (Base Sepolia)
-USDC_ASSET = os.getenv(
-    "USDC_ASSET",
-    "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",  # Base Mainnet USDC
-)
-PRICE_ATOMIC = os.getenv("PRICE_ATOMIC", "50000")  # 50000 = $0.05 USDC (6 decimals)
-FACILITATOR_URL = os.getenv("FACILITATOR_URL", "https://api.cdp.coinbase.com/platform/v2/x402")
+PAY_TO = os.getenv(
+    "PAY_TO_ADDRESS", "0xFc005cd87526Cf0EB058F64eCB4E8c37E7c10e55"
+).strip()  # Hunter's MetaMask receiving wallet; env overrides
+NETWORK = os.getenv("X402_NETWORK", "eip155:8453").strip()
+_KNOWN_USDC = {
+    "eip155:8453": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",   # Base
+    "eip155:84532": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",  # Base Sepolia
+}
+USDC_ASSET = os.getenv("USDC_ASSET", _KNOWN_USDC.get(NETWORK, "")).strip()
+PRICE_ATOMIC = os.getenv("PRICE_ATOMIC", "500000").strip()  # 500000 = $0.50
+FACILITATOR_URL = os.getenv(
+    "FACILITATOR_URL", "https://api.cdp.coinbase.com/platform/v2/x402"
+).strip().rstrip("/")
+CDP_API_KEY_ID = os.getenv("CDP_API_KEY_ID", "").strip()
+CDP_API_KEY_SECRET = os.getenv("CDP_API_KEY_SECRET", "").strip()
 DB_PATH = os.getenv("DB_PATH", "x402_ledger.db")
 
-app = FastAPI(title="Deterministic Double-Entry Verifier (x402)", version="1.0.0")
+_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_ZERO_ADDRESS = "0x" + "0" * 40
+
+
+def config_error() -> str | None:
+    """None if the paid route may run; otherwise why it must stay closed."""
+    if not _ADDRESS_RE.match(PAY_TO) or PAY_TO.lower() == _ZERO_ADDRESS:
+        return "pay_to_address_invalid"
+    if NETWORK not in _KNOWN_USDC:
+        return "network_unsupported"
+    if USDC_ASSET.lower() != _KNOWN_USDC[NETWORK].lower():
+        return "usdc_asset_network_mismatch"
+    if not PRICE_ATOMIC.isdigit() or int(PRICE_ATOMIC) <= 0:
+        return "price_atomic_invalid"
+    if not FACILITATOR_URL.startswith("https://"):
+        return "facilitator_url_invalid"
+    return None
+
+
+app = FastAPI(title="Deterministic Double-Entry Verifier (x402)", version="1.1.0")
 
 
 # --- FAIL-CLOSED SQLITE IDEMPOTENCY & AUDIT STORE ---
+def _connect() -> sqlite3.Connection:
+    parent = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(parent, exist_ok=True)
+    return sqlite3.connect(DB_PATH, timeout=10.0)
+
+
 def init_db() -> None:
-    with sqlite3.connect(DB_PATH) as conn:
+    with _connect() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS settled_requests (
@@ -37,13 +112,21 @@ def init_db() -> None:
                 payer TEXT,
                 amount_atomic TEXT NOT NULL,
                 response_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                request_hash TEXT,
+                settlement_json TEXT
             )
             """
         )
+        # Migrate a DB created by the earlier version.
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(settled_requests)")}
+        for col in ("request_hash", "settlement_json"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE settled_requests ADD COLUMN {col} TEXT")
 
 
 init_db()
+_paid_lock = asyncio.Lock()  # serialize verify+settle+persist (single instance)
 
 
 class EntryLine(BaseModel):
@@ -64,7 +147,10 @@ def build_payment_requirements(resource_url: str) -> dict:
         "error": "Payment Required",
         "resource": {
             "url": resource_url,
-            "description": "Deterministic double-entry trial balance & SHA-256 audit proof ($0.05 USDC)",
+            "description": (
+                "Deterministic double-entry trial balance & SHA-256 audit proof "
+                f"(${int(PRICE_ATOMIC) / 1_000_000:.2f} USDC)"
+            ),
             "mimeType": "application/json",
         },
         "accepts": [
@@ -91,7 +177,7 @@ def evaluate_ledger(req: VerifyRequest) -> dict:
             amt = Decimal(line.amount)
         except InvalidOperation:
             raise HTTPException(status_code=400, detail=f"Invalid decimal at index {idx}")
-        if amt <= 0:
+        if not amt.is_finite() or amt <= 0 or amt > Decimal("1000000000000000"):
             raise HTTPException(status_code=400, detail=f"Non-positive amount at index {idx}")
 
         if line.side == "debit":
@@ -129,9 +215,194 @@ def evaluate_ledger(req: VerifyRequest) -> dict:
     }
 
 
+# --- CDP FACILITATOR AUTH (per-request JWT; no static bearer token) ---
+class FacilitatorError(Exception):
+    def __init__(self, status_code: int, code: str, details: str = ""):
+        super().__init__(code)
+        self.status_code = status_code
+        self.code = code
+        self.details = details
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _cdp_jwt(method: str, host: str, path: str) -> str:
+    """Mint one JWT bound to exactly this method/host/path (exp = nbf + 120)."""
+    if not CDP_API_KEY_ID or not CDP_API_KEY_SECRET:
+        raise FacilitatorError(503, "facilitator_auth_unavailable",
+                               "CDP credentials are not configured")
+    secret = CDP_API_KEY_SECRET
+    if "BEGIN" in secret:  # EC PEM -> ES256
+        try:
+            key = serialization.load_pem_private_key(
+                secret.replace("\\n", "\n").encode(), password=None)
+        except Exception:
+            raise FacilitatorError(503, "facilitator_auth_unavailable",
+                                   "CDP secret is not a usable EC PEM key") from None
+        if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(
+            key.curve, ec.SECP256R1
+        ):
+            raise FacilitatorError(503, "facilitator_auth_unavailable",
+                                   "CDP EC secret must be a P-256 key")
+        alg = "ES256"
+    else:  # base64 Ed25519 secret: 64 bytes = 32-byte seed || public key
+        try:
+            raw = base64.b64decode(secret, validate=True)
+        except Exception:
+            raw = b""
+        if len(raw) not in (32, 64):
+            raise FacilitatorError(
+                503, "facilitator_auth_unavailable",
+                "CDP secret is neither EC PEM nor base64 Ed25519") from None
+        key = ed25519.Ed25519PrivateKey.from_private_bytes(raw[:32])
+        alg = "EdDSA"
+    now = int(time.time())
+    uri = f"{method} {host}{path}"
+    header = {"alg": alg, "kid": CDP_API_KEY_ID, "typ": "JWT",
+              "nonce": secrets.token_hex(16)}
+    # Both claim spellings appear in working CDP clients (legacy `uri`
+    # string, current SDK `uris` array); send both, bound to this request.
+    payload = {"sub": CDP_API_KEY_ID, "iss": "cdp", "aud": ["cdp_service"],
+               "nbf": now, "exp": now + 120, "uri": uri, "uris": [uri]}
+    unsigned = ".".join(
+        _b64url(json.dumps(part, separators=(",", ":")).encode())
+        for part in (header, payload)
+    )
+    if alg == "ES256":
+        der = key.sign(unsigned.encode(), ec.ECDSA(hashes.SHA256()))
+        r, s = decode_dss_signature(der)
+        signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")  # raw r||s
+    else:
+        signature = key.sign(unsigned.encode())  # Ed25519 raw 64 bytes
+    return f"{unsigned}.{_b64url(signature)}"
+
+
+def _facilitator_headers(method: str, url: str) -> dict:
+    parsed = urlparse(url)
+    headers = {"Content-Type": "application/json"}
+    host = parsed.hostname or ""
+    if host == "api.cdp.coinbase.com" or host.endswith(".coinbase.com"):
+        headers["Authorization"] = "Bearer " + _cdp_jwt(method, host, parsed.path)
+    return headers
+
+
+def _json_body(res: httpx.Response) -> dict:
+    try:
+        body = res.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+async def facilitator_verify_and_settle(facilitator_body: dict,
+                                        transport=None) -> dict:
+    """Verify, then settle. Returns the settlement with a real tx hash.
+
+    Raises FacilitatorError for every non-settled outcome; the caller must
+    not return paid work or record a settlement on any exception.
+    """
+    verify_url = f"{FACILITATOR_URL}/verify"
+    settle_url = f"{FACILITATOR_URL}/settle"
+    # Validate CDP auth before any network call: a missing-credential deploy
+    # fails cleanly with $0 moved.
+    verify_headers = _facilitator_headers("POST", verify_url)
+
+    async with httpx.AsyncClient(timeout=20.0, transport=transport) as client:
+        try:
+            verify_res = await client.post(
+                verify_url, json=facilitator_body, headers=verify_headers)
+        except httpx.HTTPError:
+            raise FacilitatorError(
+                503, "verification_unavailable",
+                "facilitator unreachable; no settlement attempted") from None
+        verify_body = _json_body(verify_res)
+        if verify_res.status_code in (401, 403):
+            raise FacilitatorError(502, "facilitator_auth_failed",
+                                   "facilitator rejected server credentials")
+        if verify_res.status_code != 200 or verify_body.get("isValid") is not True:
+            raise FacilitatorError(
+                402, "payment_verification_failed",
+                str(verify_body.get("invalidReason") or "invalid payment"))
+
+        # Fresh JWT: the uri claim for /settle differs from /verify.
+        settle_headers = _facilitator_headers("POST", settle_url)
+        try:
+            settle_res = await client.post(
+                settle_url, json=facilitator_body, headers=settle_headers)
+        except httpx.HTTPError:
+            # Ambiguous: settlement may already be on-chain. Freeze and
+            # reconcile; a blind retry could settle twice.
+            raise FacilitatorError(
+                503, "settlement_unknown_reconciliation_required",
+                "settle outcome unknown; do not retry, reconcile first") from None
+        settlement = _json_body(settle_res)
+        if settle_res.status_code in (401, 403):
+            raise FacilitatorError(502, "facilitator_auth_failed",
+                                   "facilitator rejected server credentials")
+        if settle_res.status_code != 200 or settlement.get("success") is not True:
+            raise FacilitatorError(
+                402, "settlement_failed",
+                str(settlement.get("errorReason") or "settlement rejected"))
+
+    tx_hash = settlement.get("transaction")
+    if not isinstance(tx_hash, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_hash):
+        raise FacilitatorError(
+            502, "settlement_unconfirmed",
+            "facilitator reported success without a transaction hash")
+    requirements = facilitator_body.get("paymentRequirements") or {}
+    if settlement.get("amount") and requirements.get("amount") and \
+            str(settlement["amount"]) != str(requirements["amount"]):
+        raise FacilitatorError(502, "settlement_unconfirmed",
+                               "settled amount does not match requirements")
+    if settlement.get("network") and requirements.get("network") and \
+            str(settlement["network"]) != str(requirements["network"]):
+        raise FacilitatorError(502, "settlement_unconfirmed",
+                               "settled network does not match requirements")
+    return settlement
+
+
+def _decode_payment_signature(header_value: str) -> dict:
+    padded = header_value.strip()
+    padded += "=" * (-len(padded) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        payload = json.loads(decoded.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Malformed PAYMENT-SIGNATURE header")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Malformed PAYMENT-SIGNATURE header")
+    return payload
+
+
+def _accepted_matches(payment_payload: dict, requirement: dict) -> bool:
+    """If the payer echoes what they accepted, it must be exactly our offer."""
+    accepted = payment_payload.get("accepted")
+    if accepted is None:
+        return True  # facilitator still checks against our requirements
+    if not isinstance(accepted, dict):
+        return False
+    for field in ("scheme", "network", "amount"):
+        if str(accepted.get(field)) != str(requirement.get(field)):
+            return False
+    for field in ("asset", "payTo"):
+        if str(accepted.get(field, "")).lower() != str(requirement.get(field, "")).lower():
+            return False
+    return True
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "network": NETWORK, "price_atomic_usdc": PRICE_ATOMIC}
+    err = config_error()
+    return {
+        "status": "ok" if err is None else "degraded",
+        "config_error": err,
+        "network": NETWORK,
+        "price_atomic_usdc": PRICE_ATOMIC,
+        "pay_to_configured": _ADDRESS_RE.match(PAY_TO) is not None,
+        "cdp_credentials_configured": bool(CDP_API_KEY_ID and CDP_API_KEY_SECRET),
+    }
 
 
 @app.post("/v1/verify-ledger")
@@ -140,10 +411,15 @@ async def verify_ledger(
     request: Request,
     payment_signature: str | None = Header(default=None, alias="PAYMENT-SIGNATURE"),
 ):
+    err = config_error()
+    if err is not None:
+        return JSONResponse(status_code=503,
+                            content={"error": "server_misconfigured", "details": err})
+
     resource_url = str(request.url)
     requirements = build_payment_requirements(resource_url)
 
-    # 1. No payment header -> Return x402 v2 HTTP 402 offer
+    # 1. No payment header -> x402 v2 HTTP 402 offer
     if not payment_signature:
         encoded_req = base64.b64encode(json.dumps(requirements).encode("utf-8")).decode("utf-8")
         return JSONResponse(
@@ -152,70 +428,87 @@ async def verify_ledger(
             headers={"PAYMENT-REQUIRED": encoded_req},
         )
 
-    # 2. Idempotency check (prevent double-charging or replay)
-    pay_hash = hashlib.sha256(payment_signature.encode("utf-8")).hexdigest()
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute(
-            "SELECT response_json FROM settled_requests WHERE payment_hash = ?",
-            (pay_hash,),
-        ).fetchone()
-        if row:
-            return JSONResponse(
-                status_code=200,
-                content=json.loads(row[0]),
-                headers={"X-Idempotent-Replay": "true"},
-            )
-
-    # 3. Validate input BEFORE settling funds (never charge an agent for bad JSON math)
+    # 2. Validate input BEFORE settling (never charge for bad JSON math)
     result = evaluate_ledger(payload)
+    request_hash = hashlib.sha256(
+        payload.model_dump_json().encode("utf-8")).hexdigest()
+    pay_hash = hashlib.sha256(payment_signature.encode("utf-8")).hexdigest()
 
-    # 4. Decode agent's signed payment payload & verify + settle via x402 facilitator
-    try:
-        payment_payload = json.loads(base64.b64decode(payment_signature).decode("utf-8"))
-    except Exception:
-        raise HTTPException(status_code=400, detail="Malformed PAYMENT-SIGNATURE header")
+    async with _paid_lock:
+        # 3. Idempotency, bound to this exact request body
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT response_json, request_hash, settlement_json "
+                "FROM settled_requests WHERE payment_hash = ?",
+                (pay_hash,),
+            ).fetchone()
+        if row:
+            if row[1] is not None and row[1] != request_hash:
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "payment_already_used_for_different_request"},
+                )
+            headers = {"X-Idempotent-Replay": "true"}
+            if row[2]:
+                headers["PAYMENT-RESPONSE"] = base64.b64encode(
+                    row[2].encode("utf-8")).decode("utf-8")
+            return JSONResponse(status_code=200, content=json.loads(row[0]),
+                                headers=headers)
 
-    facilitator_body = {
-        "x402Version": 2,
-        "paymentPayload": payment_payload,
-        "paymentRequirements": requirements["accepts"][0],
-    }
-
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        verify_res = await client.post(f"{FACILITATOR_URL}/verify", json=facilitator_body)
-        if verify_res.status_code != 200 or not verify_res.json().get("isValid"):
+        # 4. Decode the signed payment and verify + settle via facilitator.
+        #    Requirements are server-built; the payer cannot set the price.
+        payment_payload = _decode_payment_signature(payment_signature)
+        requirement = requirements["accepts"][0]
+        if not _accepted_matches(payment_payload, requirement):
             return JSONResponse(
                 status_code=402,
-                content={"error": "Payment verification failed", "details": verify_res.text},
+                content={"error": "payment_verification_failed",
+                         "details": "accepted requirements do not match offer"},
             )
+        facilitator_body = {
+            "x402Version": 2,
+            "paymentPayload": payment_payload,
+            "paymentRequirements": requirement,
+        }
+        try:
+            settlement = await facilitator_verify_and_settle(facilitator_body)
+        except FacilitatorError as exc:
+            return JSONResponse(status_code=exc.status_code,
+                                content={"error": exc.code, "details": exc.details})
 
-        settle_res = await client.post(f"{FACILITATOR_URL}/settle", json=facilitator_body)
-        if settle_res.status_code != 200 or not settle_res.json().get("success"):
+        # 5. Persist settled state before returning the paid result.
+        try:
+            with _connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO settled_requests
+                        (payment_hash, tx_hash, payer, amount_atomic,
+                         response_json, created_at, request_hash, settlement_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(payment_hash) DO NOTHING
+                    """,
+                    (
+                        pay_hash,
+                        settlement.get("transaction", ""),
+                        settlement.get("payer", ""),
+                        PRICE_ATOMIC,
+                        json.dumps(result),
+                        datetime.now(timezone.utc).isoformat(),
+                        request_hash,
+                        json.dumps(settlement),
+                    ),
+                )
+        except sqlite3.Error:
+            # Money settled but the record failed: surface the tx hash for
+            # reconciliation instead of pretending nothing happened.
             return JSONResponse(
-                status_code=402,
-                content={"error": "Settlement failed", "details": settle_res.text},
+                status_code=503,
+                content={"error": "settlement_record_failed",
+                         "details": "settled on-chain; reconcile by tx hash",
+                         "transaction": settlement.get("transaction", "")},
             )
 
-        settlement = settle_res.json()
-
-    # 5. Persist settled state & return 200 OK with PAYMENT-RESPONSE receipt
     receipt_b64 = base64.b64encode(json.dumps(settlement).encode("utf-8")).decode("utf-8")
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO settled_requests (payment_hash, tx_hash, payer, amount_atomic, response_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                pay_hash,
-                settlement.get("transaction", ""),
-                settlement.get("payer", ""),
-                PRICE_ATOMIC,
-                json.dumps(result),
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-
     return JSONResponse(
         status_code=200,
         content=result,
@@ -227,28 +520,3 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
-    FACILITATOR_BEARER_TOKEN = os.getenv("FACILITATOR_BEARER_TOKEN", "").strip()
-        headers = {"Content-Type": "application/json"}
-    if FACILITATOR_BEARER_TOKEN:
-        headers["Authorization"] = f"Bearer {FACILITATOR_BEARER_TOKEN}"
-
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        verify_res = await client.post(
-            f"{FACILITATOR_URL}/verify", json=facilitator_body, headers=headers
-        )
-        if verify_res.status_code != 200 or not verify_res.json().get("isValid"):
-            return JSONResponse(
-                status_code=402,
-                content={"error": "Payment verification failed", "details": verify_res.text},
-            )
-
-        settle_res = await client.post(
-            f"{FACILITATOR_URL}/settle", json=facilitator_body, headers=headers
-        )
-        if settle_res.status_code != 200 or not settle_res.json().get("success"):
-            return JSONResponse(
-                status_code=402,
-                content={"error": "Settlement failed", "details": settle_res.text},
-            )
-
-        settlement = settle_res.json()
