@@ -148,10 +148,13 @@ def build_payment_requirements(resource_url: str) -> dict:
         "resource": {
             "url": resource_url,
             "description": (
-                "Deterministic double-entry trial balance & SHA-256 audit proof "
-                f"(${int(PRICE_ATOMIC) / 1_000_000:.2f} USDC)"
+                "Pay-per-call accounting verification: submit a journal batch, "
+                "receive a deterministic trial-balance audit proof "
+                f"(${int(PRICE_ATOMIC) / 1_000_000:.2f} USDC per verified batch)"
             ),
             "mimeType": "application/json",
+            "serviceName": "LedgerProof x402 Verifier",
+            "tags": ["accounting", "audit", "ledger", "trial-balance", "x402"],
         },
         "accepts": [
             {
@@ -164,6 +167,94 @@ def build_payment_requirements(resource_url: str) -> dict:
                 "extra": {"name": "USD Coin", "version": "2"},
             }
         ],
+        # Bazaar discovery declaration: facilitators catalog this endpoint
+        # from the first settled payment whose payload echoes `resource`
+        # and `extensions` from this challenge. `info` is example data;
+        # `schema` is the JSON Schema that validates `info`.
+        "extensions": {
+            "bazaar": {
+                "info": {
+                    "input": {
+                        "type": "http",
+                        "method": "POST",
+                        "bodyType": "json",
+                        "body": {
+                            "batch_id": "2026-12-26-journal-001",
+                            "currency": "USD",
+                            "entries": [
+                                {"account": "cash", "side": "debit",
+                                 "amount": "125.50"},
+                                {"account": "revenue", "side": "credit",
+                                 "amount": "125.50"},
+                            ],
+                        },
+                    },
+                    "output": {
+                        "type": "json",
+                        "example": {
+                            "batch_id": "2026-12-26-journal-001",
+                            "currency": "USD",
+                            "is_balanced": True,
+                            "total_debit": "125.50",
+                            "total_credit": "125.50",
+                            "delta": "0.00",
+                            "audit_sha256": "<sha256 of canonical batch>",
+                            "verified_at": "2026-12-26T00:00:00+00:00",
+                        },
+                    },
+                },
+                "schema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "required": ["input"],
+                    "properties": {
+                        "input": {
+                            "type": "object",
+                            "required": ["type", "method", "bodyType", "body"],
+                            "properties": {
+                                "type": {"type": "string", "const": "http"},
+                                "method": {"type": "string", "const": "POST"},
+                                "bodyType": {"type": "string", "const": "json"},
+                                "body": {
+                                    "type": "object",
+                                    "required": ["batch_id", "entries"],
+                                    "properties": {
+                                        "batch_id": {"type": "string"},
+                                        "currency": {"type": "string"},
+                                        "entries": {
+                                            "type": "array",
+                                            "minItems": 2,
+                                            "items": {
+                                                "type": "object",
+                                                "required": ["account", "side",
+                                                             "amount"],
+                                                "properties": {
+                                                    "account": {"type": "string"},
+                                                    "side": {
+                                                        "type": "string",
+                                                        "enum": ["debit",
+                                                                 "credit"],
+                                                    },
+                                                    "amount": {"type": "string"},
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        "output": {
+                            "type": "object",
+                            "required": ["type"],
+                            "properties": {
+                                "type": {"type": "string"},
+                                "example": {"type": "object"},
+                            },
+                        },
+                    },
+                },
+            }
+        },
     }
 
 
@@ -390,6 +481,56 @@ def _accepted_matches(payment_payload: dict, requirement: dict) -> bool:
         if str(accepted.get(field, "")).lower() != str(requirement.get(field, "")).lower():
             return False
     return True
+
+
+@app.get("/")
+def service_info(request: Request):
+    """Machine-readable service descriptor for agents and catalogs."""
+    base = str(request.base_url).rstrip("/")
+    return {
+        "service": "LedgerProof x402 Verifier",
+        "description": (
+            "Pay-per-call accounting verification API gated by x402 v2 "
+            "stablecoin payments on Base Mainnet. No API keys, accounts, or "
+            "subscriptions: submit a journal batch, get a machine-readable "
+            "payment challenge if unpaid, pay in USDC via a facilitator, "
+            "receive a deterministic trial-balance audit proof."
+        ),
+        "price": {
+            "amount_atomic": PRICE_ATOMIC,
+            "amount_usdc": f"{int(PRICE_ATOMIC) / 1_000_000:.2f}",
+            "asset": USDC_ASSET,
+            "network": NETWORK,
+            "payTo": PAY_TO,
+            "scheme": "exact",
+            "protocol": "x402 v2",
+        },
+        "endpoints": {
+            "health": f"{base}/health",
+            "verify_ledger": f"{base}/v1/verify-ledger",
+            "docs": f"{base}/docs",
+        },
+        "paid_endpoint": {
+            "method": "POST",
+            "path": "/v1/verify-ledger",
+            "payment_header": "PAYMENT-SIGNATURE",
+            "receipt_header": "PAYMENT-RESPONSE",
+            "input_example": {
+                "batch_id": "2026-12-26-journal-001",
+                "currency": "USD",
+                "entries": [
+                    {"account": "cash", "side": "debit", "amount": "125.50"},
+                    {"account": "revenue", "side": "credit", "amount": "125.50"},
+                ],
+            },
+            "output_fields": [
+                "batch_id", "currency", "is_balanced", "total_debit",
+                "total_credit", "delta", "audit_sha256", "verified_at",
+            ],
+        },
+        "config_error": config_error(),
+        "cdp_credentials_configured": bool(CDP_API_KEY_ID and CDP_API_KEY_SECRET),
+    }
 
 
 @app.get("/health")
