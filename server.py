@@ -55,6 +55,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -95,7 +96,11 @@ def config_error() -> str | None:
     return None
 
 
-app = FastAPI(title="Deterministic Double-Entry Verifier (x402)", version="1.1.0")
+app = FastAPI(title="Deterministic Double-Entry Verifier (x402)", version="1.2.0")
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "PAYMENT-SIGNATURE"],
+    expose_headers=["PAYMENT-RESPONSE"])
 
 
 # --- FAIL-CLOSED SQLITE IDEMPOTENCY & AUDIT STORE ---
@@ -412,6 +417,10 @@ async def facilitator_verify_and_settle(facilitator_body: dict,
                 503, "verification_unavailable",
                 "facilitator unreachable; no settlement attempted") from None
         verify_body = _json_body(verify_res)
+        if verify_res.status_code == 429 or verify_res.status_code >= 500:
+            raise FacilitatorError(
+                503, "facilitator_unavailable",
+                "facilitator rate-limited or unavailable; no settlement attempted, retry later")
         if verify_res.status_code in (401, 403):
             raise FacilitatorError(502, "facilitator_auth_failed",
                                    "facilitator rejected server credentials")
@@ -432,6 +441,11 @@ async def facilitator_verify_and_settle(facilitator_body: dict,
                 503, "settlement_unknown_reconciliation_required",
                 "settle outcome unknown; do not retry, reconcile first") from None
         settlement = _json_body(settle_res)
+        if settle_res.status_code == 429 or settle_res.status_code >= 500:
+            # Ambiguous after verify passed: freeze, reconcile, never blind-retry.
+            raise FacilitatorError(
+                503, "settlement_unknown_reconciliation_required",
+                "facilitator rate-limited or unavailable during settle; reconcile first")
         if settle_res.status_code in (401, 403):
             raise FacilitatorError(502, "facilitator_auth_failed",
                                    "facilitator rejected server credentials")
@@ -536,6 +550,48 @@ def service_info(request: Request):
         "facilitator_configured": FACILITATOR_URL.startswith("https://"),
         "cdp_credentials_configured": bool(CDP_API_KEY_ID and CDP_API_KEY_SECRET),
     }
+
+
+@app.get("/ready")
+async def ready():
+    """Read-only readiness: config + facilitator advertises exact/Base.
+    No payment is attempted; $0 moves."""
+    err = config_error()
+    checks = {"config_ok": err is None, "facilitator_host": urlparse(FACILITATOR_URL).hostname,
+              "facilitator_supports_exact_base": False, "bazaar_extension": False}
+    if err is None:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                res = await client.get(f"{FACILITATOR_URL}/supported")
+            body = _json_body(res)
+            kinds = body.get("kinds") or []
+            checks["facilitator_supports_exact_base"] = any(
+                isinstance(k, dict) and k.get("scheme") == "exact"
+                and k.get("network") == NETWORK for k in kinds)
+            checks["bazaar_extension"] = "bazaar" in (body.get("extensions") or [])
+        except Exception:
+            checks["facilitator_error"] = "unreachable"
+    checks["ready"] = bool(checks["config_ok"] and checks["facilitator_supports_exact_base"])
+    return checks
+
+
+@app.get("/v1/receipts/{tx_hash}")
+def receipt_lookup(tx_hash: str):
+    """Public receipt evidence by transaction hash (on-chain data is public).
+    404 until a settlement with that hash is recorded by this instance."""
+    if not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_hash):
+        raise HTTPException(status_code=400, detail="tx_hash must be 0x + 64 hex")
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT tx_hash, payer, amount_atomic, created_at, settlement_json "
+            "FROM settled_requests WHERE lower(tx_hash) = lower(?)",
+            (tx_hash,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="no settlement recorded for tx_hash")
+    return {"tx_hash": row[0], "payer": row[1], "amount_atomic": row[2],
+            "network": NETWORK, "recorded_at": row[3],
+            "basescan": f"https://basescan.org/tx/{row[0]}",
+            "settlement": json.loads(row[4]) if row[4] else None}
 
 
 PAY_PAGE_HTML = """<!doctype html>
