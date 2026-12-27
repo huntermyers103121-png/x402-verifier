@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: ledgerproof-proxy
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    envVars:
+      - key: X402_SIDECAR_URL
+        value: https://x402-verifier-wuq0.onrender.com
+      - key: X402_SIDECAR_TOKEN
+        sync: false
+      - key: X402_PAY_TO_ADDRESS
+        value: 0xFc005cd87526Cf0EB058F64eCB4E8c37E7c10e55
+      - key: X402_AMOUNT_ATOMIC
+        value: "500000"
