@@ -361,6 +361,83 @@ export function build402Body(args: {
         extra: { name: "USD Coin", version: "2" },
       },
     ],
+    extensions: {
+      bazaar: {
+        info: {
+          input: {
+            type: "http",
+            method: "POST",
+            bodyType: "json",
+            body: {
+              batch_id: "2026-12-26-journal-001",
+              currency: "USD",
+              entries: [
+                { account: "cash", side: "debit", amount: "125.50" },
+                { account: "revenue", side: "credit", amount: "125.50" },
+              ],
+            },
+          },
+          output: {
+            type: "json",
+            example: {
+              batch_id: "2026-12-26-journal-001",
+              currency: "USD",
+              is_balanced: true,
+              total_debit: "125.50",
+              total_credit: "125.50",
+              delta: "0.00",
+              audit_sha256: "<sha256 of canonical batch>",
+              verified_at: "2026-12-26T00:00:00+00:00",
+            },
+          },
+        },
+        schema: {
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          type: "object",
+          required: ["input"],
+          properties: {
+            input: {
+              type: "object",
+              required: ["type", "method", "bodyType", "body"],
+              properties: {
+                type: { type: "string", const: "http" },
+                method: { type: "string", const: "POST" },
+                bodyType: { type: "string", const: "json" },
+                body: {
+                  type: "object",
+                  required: ["batch_id", "entries"],
+                  properties: {
+                    batch_id: { type: "string" },
+                    currency: { type: "string" },
+                    entries: {
+                      type: "array",
+                      minItems: 2,
+                      items: {
+                        type: "object",
+                        required: ["account", "side", "amount"],
+                        properties: {
+                          account: { type: "string" },
+                          side: { type: "string", enum: ["debit", "credit"] },
+                          amount: { type: "string" },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            output: {
+              type: "object",
+              required: ["type"],
+              properties: {
+                type: { type: "string" },
+                example: { type: "object" },
+              },
+            },
+          },
+        },
+      },
+    },
   };
   if (args.stripeMode !== "off") {
     body.alternateRails = [
@@ -369,7 +446,7 @@ export function build402Body(args: {
         mode: args.stripeMode,
         amount: args.amountCents,
         currency: "usd",
-        create_intent_url: "/v1/verify-ledger/stripe-intent",
+        create_intent_url: "/api/verify-ledger/stripe-intent",
         challenge_token: args.challengeToken,
       },
     ];

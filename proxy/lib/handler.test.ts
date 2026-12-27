@@ -27,7 +27,20 @@ test("unpaid: pure x402 402, exact terms, USD Coin domain", async () => {
   assert.equal(accepts.network, "eip155:8453");
   assert.equal((accepts.extra as Record<string, unknown>).name, "USD Coin");
   assert.equal(r.body.alternateRails, undefined);
+  assert.ok((r.body.extensions as Record<string, unknown>).bazaar);
   assert.ok(r.headers["PAYMENT-REQUIRED"]);
+  assert.equal(calls, 0);
+});
+
+test("empty discovery probe: 402 before body validation", async () => {
+  let calls = 0;
+  const settle = async (): Promise<SettleResult> => {
+    calls += 1;
+    return [true, {}];
+  };
+  const r = await handleVerifyLedger({ body: {}, paymentSignature: null, resourceUrl: URL_, settle });
+  assert.equal(r.status, 402);
+  assert.ok((r.body.extensions as Record<string, unknown>).bazaar);
   assert.equal(calls, 0);
 });
 

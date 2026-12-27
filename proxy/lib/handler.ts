@@ -8,6 +8,7 @@
 // 503 settlement_unknown; the payer must never be asked to re-sign.
 
 import { build402Body, evaluateLedger, type VerifyBatch } from "./dual-rail-core.ts";
+import type { StripeRail } from "./stripe-rail.ts";
 import type { SettleResult } from "./x402.ts";
 
 export const PAY_TO = "0xFc005cd87526Cf0EB058F64eCB4E8c37E7c10e55";
@@ -59,27 +60,82 @@ export async function handleVerifyLedger(args: {
   resourceUrl: string;
   settle: SettleFn;
   now?: () => Date;
+  // Present only when the Stripe rail config is fully ready (fail-closed
+  // in lib/stripe-rail.ts). Absent/null => byte-identical x402-only 402.
+  stripeRail?: StripeRail | null;
 }): Promise<HandlerResult> {
-  let result;
+  let batch: VerifyBatch | null = null;
+  let result: ReturnType<typeof evaluateLedger> | null = null;
+  let validationError: unknown = null;
   try {
-    result = evaluateLedger(validateBatchShape(args.body));
+    batch = validateBatchShape(args.body);
+    result = evaluateLedger(batch);
   } catch (err) {
+    validationError = err;
+  }
+  const bodyObj =
+    args.body !== null && typeof args.body === "object" && !Array.isArray(args.body)
+      ? (args.body as Record<string, unknown>)
+      : {};
+  const hasStripeFields =
+    bodyObj.stripe_intent_id !== undefined || bodyObj.challenge_token !== undefined;
+  // Discovery probes must reach the 402 before body validation. A signed
+  // payment or Stripe redemption still validates first, so nothing can be
+  // charged for an invalid batch.
+  if (validationError && (args.paymentSignature || hasStripeFields)) {
     return {
       status: 400,
-      body: { error: "invalid_batch", details: err instanceof Error ? err.message : "invalid" },
+      body: {
+        error: "invalid_batch",
+        details: validationError instanceof Error ? validationError.message : "invalid",
+      },
       headers: {},
     };
   }
 
+  // PAYMENT-SIGNATURE wins over any Stripe fields in the body: a signed
+  // x402 payment is unambiguous and must never be misrouted.
   if (!args.paymentSignature) {
+    const hasIntent = bodyObj.stripe_intent_id !== undefined;
+    const hasToken = bodyObj.challenge_token !== undefined;
+    if (hasIntent || hasToken) {
+      if (!hasIntent || !hasToken) {
+        return {
+          status: 400,
+          body: { error: "stripe_redemption_requires_intent_and_challenge" },
+          headers: {},
+        };
+      }
+      if (!args.stripeRail) {
+        return { status: 503, body: { error: "rail_unavailable" }, headers: {} };
+      }
+      const redeemed = await args.stripeRail.redeem({
+        batch: batch as VerifyBatch,
+        stripeIntentId: bodyObj.stripe_intent_id,
+        challengeToken: bodyObj.challenge_token,
+      });
+      return { status: redeemed.status, body: redeemed.body, headers: {} };
+    }
+
+    // Unpaid probe: pure x402 accepts[] always. Stripe is advertised
+    // outside accepts[] only when the rail is ready, with a fresh attempt
+    // + challenge token. No PaymentIntent exists yet at this point.
+    const begun = result
+      ? args.stripeRail?.beginAttempt(result.request_hash, result.audit_sha256)
+      : undefined;
     const challenge = build402Body({
       resourceUrl: args.resourceUrl,
       payTo: PAY_TO,
       usdcAsset: USDC_ASSET,
       amountCents: PRICE_CENTS,
-      challengeToken: "",
-      stripeMode: "off", // Stripe rail not wired in this deployment
+      challengeToken: begun?.challengeToken ?? "",
+      stripeMode: begun ? "live" : "off",
     });
+    if (begun && Array.isArray(challenge.alternateRails)) {
+      const rail = challenge.alternateRails[0] as Record<string, unknown>;
+      rail.attempt_id = begun.attemptId;
+      rail.stripe_pay_url = "/stripe-pay";
+    }
     return {
       status: 402,
       body: challenge,
@@ -89,6 +145,9 @@ export async function handleVerifyLedger(args: {
     };
   }
 
+  if (!result) {
+    return { status: 400, body: { error: "invalid_batch" }, headers: {} };
+  }
   const [ok, receipt] = await args.settle(args.paymentSignature, result.audit_sha256);
   if (!ok) {
     const unknown = receipt.settlement_unknown === true;
