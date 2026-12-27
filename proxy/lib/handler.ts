@@ -8,7 +8,7 @@
 // 503 settlement_unknown; the payer must never be asked to re-sign.
 
 import { build402Body, evaluateLedger, type VerifyBatch } from "./dual-rail-core.ts";
-import type { StripeRail } from "./stripe-rail.ts";
+export interface StripeRail { redeem(args: { batch: VerifyBatch; stripeIntentId: unknown; challengeToken: unknown }): Promise<{ status: number; body: Record<string, unknown> }>; beginAttempt(requestHash: string, auditSha256: string): { challengeToken: string; attemptId: string } | null | undefined; }
 import type { SettleResult } from "./x402.ts";
 
 export const PAY_TO = "0xFc005cd87526Cf0EB058F64eCB4E8c37E7c10e55";
@@ -61,7 +61,7 @@ export async function handleVerifyLedger(args: {
   settle: SettleFn;
   now?: () => Date;
   // Present only when the Stripe rail config is fully ready (fail-closed
-  // in lib/stripe-rail.ts). Absent/null => byte-identical x402-only 402.
+  // when a Stripe rail is wired in). Absent/null => byte-identical x402-only 402.
   stripeRail?: StripeRail | null;
 }): Promise<HandlerResult> {
   let batch: VerifyBatch | null = null;
