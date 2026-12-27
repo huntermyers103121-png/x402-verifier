@@ -103,3 +103,43 @@ facilitator call — paid requests never settle unauthenticated.
   when the facilitator settles a payment whose payload echoes the
   challenge's `resource` and `extensions`; until then the endpoint is
   reachable directly but not catalog-listed.
+
+## Customer agent (`customer_agent.py`)
+
+A one-shot x402 buyer for customers/agents who want to pay for a verified
+batch. It is the customer's side: whoever runs it funds it with their own
+wallet. Verification and sending are split - Step 1 moves $0 and only
+earns eligibility to request approval; Step 2 needs an exact typed phrase
+and makes at most one $0.50 payment. There is no polling loop and no LLM
+in the payment path.
+
+```bash
+pip install eth-account
+
+# Step 1 - verify only ($0): checks /ready and every 402 challenge field
+python3 customer_agent.py
+
+# Optional: verify your own journal batch instead of the sample
+python3 customer_agent.py --batch my-batch.json
+
+# Offline policy tests ($0, nothing broadcast)
+python3 customer_agent.py --self-test
+
+# Step 2 - pay exactly once. Key stays on your machine (env or hidden
+# prompt, never a CLI argument). Buyer wallet must differ from payTo and
+# hold >= 0.50 USDC on Base; no ETH needed (facilitator submits).
+AGENT_PRIVATE_KEY=0x... python3 customer_agent.py --execute
+# then type exactly: PAY 0.50 USDC TO 0xFc005cd87526Cf0EB058F64eCB4E8c37E7c10e55
+```
+
+Safety rails, enforced in code before any signature:
+
+- Exact-terms validation: scheme `exact`, network `eip155:8453`, amount
+  `500000`, native Base USDC, fixed payTo. Any deviation stops the run.
+- Persistent daily cap (default $5.00, hard ceiling $100) stored in
+  `~/.ledgerproof-customer-agent.json`; restarting does not reset it.
+- Ambiguous outcomes after signing (timeout, 409, 503, 5xx) freeze the
+  agent. Reconcile on-chain first, then `python3 customer_agent.py
+  --clear-freeze`. Never blindly re-run a payment that may have settled.
+- `python3 customer_agent.py --status` shows spend, freeze state, and
+  past payment tx hashes.
