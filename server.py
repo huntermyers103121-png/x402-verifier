@@ -31,6 +31,12 @@ Render -> Environment (secrets there only, never in chat or the repo):
     DB_PATH               point at a Render persistent disk if you have one;
                           the default file is wiped on redeploy (the on-chain
                           EIP-3009 nonce still prevents a second settlement)
+    X402_SIDECAR_TOKEN    shared secret for POST /settle (proxy -> sidecar);
+                          >= 32 chars, secret storage only, never in repo/chat
+    SIDECAR_LIVE_ENABLED  only exact "true" enables /settle live settlement;
+                          anything else = 503 live_disabled, $0 moves
+    SIDECAR_DB_PATH       sidecar attempt store (default sidecar_attempts.db;
+                          ephemeral on Render without a persistent disk)
 Delete FACILITATOR_BEARER_TOKEN if it was set; it is not used.
 requirements.txt must include: fastapi, uvicorn, httpx, pydantic, cryptography
 """
@@ -54,6 +60,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -135,6 +142,39 @@ def init_db() -> None:
 
 init_db()
 _paid_lock = asyncio.Lock()  # serialize verify+settle+persist (single instance)
+
+
+# --- SIDECAR SETTLE (POST /settle, token-gated, live-off unless opted in) ---
+# The Next.js proxy forwards a payer's x402 v2 PAYMENT-SIGNATURE here; this
+# service validates exact terms, binds proof to one audit, then runs
+# facilitator verify -> settle. Fail-closed: any config problem leaves
+# /settle at 503 sidecar_misconfigured and never affects /v1/verify-ledger.
+def _build_sidecar():
+    if config_error() is not None:
+        raise ValueError("main config invalid")
+    if "cdp.coinbase.com" in FACILITATOR_URL:
+        # Sidecar client sends no CDP JWTs; refuse rather than fail per-call.
+        raise ValueError("sidecar requires a no-key facilitator (PayAI)")
+    from sidecar_settle import HttpFacilitator, SidecarConfig, SidecarSettleService
+    cfg = SidecarConfig(
+        token=os.getenv("X402_SIDECAR_TOKEN", ""),
+        pay_to=PAY_TO,
+        amount_atomic=PRICE_ATOMIC,
+        asset=USDC_ASSET,
+        network=NETWORK,
+        live_enabled=os.getenv("SIDECAR_LIVE_ENABLED") == "true",
+        db_path=os.getenv("SIDECAR_DB_PATH", "sidecar_attempts.db"),
+    )
+    facilitator = HttpFacilitator(FACILITATOR_URL)
+    return SidecarSettleService(cfg, facilitator.verify, facilitator.settle)
+
+
+try:
+    _sidecar = _build_sidecar()
+    _sidecar_error = None
+except Exception as _exc:  # never crash the paid verifier over the sidecar
+    _sidecar = None
+    _sidecar_error = type(_exc).__name__
 
 
 class EntryLine(BaseModel):
@@ -694,7 +734,33 @@ def health():
         "facilitator_host": urlparse(FACILITATOR_URL).hostname,
         "facilitator_configured": FACILITATOR_URL.startswith("https://"),
         "cdp_credentials_configured": bool(CDP_API_KEY_ID and CDP_API_KEY_SECRET),
+        "sidecar_settle_configured": _sidecar is not None,
+        "sidecar_live_enabled": bool(_sidecar and _sidecar.config.live_enabled),
     }
+
+
+@app.post("/settle")
+async def sidecar_settle(request: Request):
+    """Token-gated sidecar settle for the Next.js proxy. Not a public
+    payment endpoint: without x-sidecar-token it is 401, and with live
+    settlement disabled it is 503 live_disabled ($0 moves)."""
+    if _sidecar is None:
+        return JSONResponse(status_code=503, content={
+            "error": "sidecar_misconfigured", "settlement_unknown": False})
+    status, body = await run_in_threadpool(
+        _sidecar.handle_settle, dict(request.headers), await request.body())
+    return JSONResponse(status_code=status, content=body)
+
+
+@app.get("/settle/{idempotency_key}")
+async def sidecar_reconcile(idempotency_key: str, request: Request):
+    """Read-only reconciliation for a frozen sidecar attempt."""
+    if _sidecar is None:
+        return JSONResponse(status_code=503, content={
+            "error": "sidecar_misconfigured", "settlement_unknown": False})
+    status, body = await run_in_threadpool(
+        _sidecar.handle_reconcile, dict(request.headers), idempotency_key)
+    return JSONResponse(status_code=status, content=body)
 
 
 @app.post("/v1/verify-ledger")
