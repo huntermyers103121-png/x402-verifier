@@ -143,3 +143,16 @@ Safety rails, enforced in code before any signature:
   --clear-freeze`. Never blindly re-run a payment that may have settled.
 - `python3 customer_agent.py --status` shows spend, freeze state, and
   past payment tx hashes.
+
+## Pay by card (Stripe)
+
+Prefer card over USDC? Verification credits are $0.50 per call either way:
+
+- **10 calls — $5:** https://buy.stripe.com/14A7sN0re0BKa2N4SV9EI01
+- **2,000 calls — $1,000:** https://buy.stripe.com/8x2eVfc9W1FO6QB99b9EI00
+
+Credits are fulfilled after payment: reply to your Stripe receipt email
+with your journal-entry batches to receive trial-balance proofs by reply,
+or request API credit provisioning. Autonomous agents can skip the card
+checkout and pay per call in USDC via x402 at
+https://ledgerproof-proxy.onrender.com/api/verify-ledger
