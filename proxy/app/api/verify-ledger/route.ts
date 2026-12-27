@@ -12,11 +12,19 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ error: "invalid_json" }, { status: 400 });
   }
+  // Behind Render's proxy req.url carries the internal host
+  // (localhost:10000); the 402 resource must be the public URL payers
+  // echo back for facilitator discovery.
+  const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
+  const proto = req.headers.get("x-forwarded-proto") ?? "https";
+  const resourceUrl = host
+    ? `${proto}://${host}/api/verify-ledger`
+    : req.url;
   try {
     const result = await handleVerifyLedger({
       body,
       paymentSignature: req.headers.get("payment-signature"),
-      resourceUrl: req.url,
+      resourceUrl,
       settle: (sig, audit) => settleX402(sig, audit),
     });
     return NextResponse.json(result.body, {
