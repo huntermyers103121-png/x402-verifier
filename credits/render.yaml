@@ -1,0 +1,27 @@
+# LedgerProof credits + Pattern B ticket booth — Render blueprint.
+# Single instance ONLY: the persistent disk enforces this, which is what
+# keeps the SQLite nonce store + credit ledger consistent.
+services:
+  - type: web
+    name: ledgerproof-credits
+    runtime: python
+    plan: starter            # $7/mo, always-on (free tier has no disk)
+    region: oregon
+    buildCommand: python3 ledgerproof_prepaid_credits_v2.py self-test
+    startCommand: >-
+      python3 ledgerproof_prepaid_credits_v2.py
+      --db /var/data/ledgerproof_credits.db serve --host 0.0.0.0
+    healthCheckPath: /health
+    numInstances: 1
+    autoDeploy: false        # manual deploys only; ledger service
+    disk:
+      name: credits-data
+      mountPath: /var/data
+      sizeGB: 1              # $0.25/mo; grows later if ever needed
+    envVars:
+      - key: LP_CREDITS_OWNER_TOKEN
+        sync: false          # Hunter enters in Render env, never chat
+      - key: LP_TICKET_SIGNING_SECRET
+        sync: false          # >=32 chars, Hunter enters in Render env
+      - key: PYTHON_VERSION
+        value: "3.12.7"
