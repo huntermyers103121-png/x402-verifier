@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: ledgerproof-agent-purchase
+    runtime: node
+    region: oregon
+    plan: starter
+    rootDir: agent-purchase
+    buildCommand: node --check agent-purchase-server.mjs
+    startCommand: node agent-purchase-server.mjs
+    healthCheckPath: /health
+    autoDeploy: false
+    disk:
+      name: agent-purchase-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: DB_PATH
+        value: /var/data/agent-purchase.sqlite
+      - key: LIVE_CHECKOUT_ENABLED
+        value: "false"
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: AGENT_SIGNING_SECRET
+        generateValue: true
