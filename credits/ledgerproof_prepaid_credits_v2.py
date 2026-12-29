@@ -949,13 +949,32 @@ class TicketBooth:
                 if key is None or key["key_version"] != claims.get("kv"):
                     raise CreditError("unauthorized",
                                       "ticket key rotated or revoked")
-                try:
-                    conn.execute(
-                        "INSERT INTO spent_tickets(jti,account_id,audit_hash,"
-                        "redeemed_at) VALUES(?,?,?,?)",
-                        (claims["jti"], claims["sub"], audit_hash, _now()))
-                except sqlite3.IntegrityError:
+                spent = conn.execute(
+                    "SELECT * FROM spent_tickets WHERE jti=?",
+                    (claims["jti"],)).fetchone()
+                if spent is not None:
+                    # Safe retry after a lost response: same ticket + same
+                    # audit_hash returns the original redemption, no
+                    # second debit. Any other reuse is a replay conflict.
+                    if spent["account_id"] == claims["sub"] and \
+                            spent["audit_hash"] == audit_hash:
+                        prior = conn.execute(
+                            "SELECT * FROM redemptions WHERE audit_hash=?",
+                            (audit_hash,)).fetchone()
+                        balance = conn.execute(
+                            "SELECT balance_credits FROM accounts "
+                            "WHERE account_id=?",
+                            (claims["sub"],)).fetchone()["balance_credits"]
+                        conn.execute("COMMIT")
+                        return {"status": "ALREADY_REDEEMED",
+                                "redemption_id": prior["redemption_id"],
+                                "account_id": claims["sub"],
+                                "balance_credits": balance}
                     raise CreditError("conflict", "ticket already redeemed")
+                conn.execute(
+                    "INSERT INTO spent_tickets(jti,account_id,audit_hash,"
+                    "redeemed_at) VALUES(?,?,?,?)",
+                    (claims["jti"], claims["sub"], audit_hash, _now()))
                 existing = conn.execute(
                     "SELECT * FROM redemptions WHERE audit_hash=?",
                     (audit_hash,)).fetchone()
@@ -1155,8 +1174,15 @@ def make_handler(svc: PrepaidCredits, owner_token: str,
                 if path == "/v1/tickets/redeem":
                     # Service-side only: the verifier redeems after it has
                     # the paid result ready; ticket holders cannot burn
-                    # their own ticket without delivery.
-                    if not self._owner_ok():
+                    # their own ticket without delivery. Accepts the owner
+                    # token OR a scoped redeem token (LP_TICKET_REDEEM_TOKEN,
+                    # shared with the proxy via env group; it authorizes
+                    # ONLY this endpoint, never issue/backup/trial-balance).
+                    redeem_token = os.environ.get("LP_TICKET_REDEEM_TOKEN", "")
+                    presented = self.headers.get("X-Redeem-Token") or ""
+                    redeem_ok = len(redeem_token) >= 16 and hmac.compare_digest(
+                        presented.encode(), redeem_token.encode())
+                    if not (self._owner_ok() or redeem_ok):
                         return self._send(403, {"error": "owner token required"})
                     return self._send(200, self._booth().redeem_ticket(
                         data.get("ticket", ""), data.get("audit_hash", "")))
@@ -1306,8 +1332,10 @@ def self_test() -> int:
         check("redeem debits exactly 1 credit",
               redeemed["status"] == "REDEEMED"
               and redeemed["balance_credits"] == 9)
-        expect_error("ticket replay refused", "conflict",
-                     lambda: booth.redeem_ticket(minted["ticket"], audit))
+        replay = booth.redeem_ticket(minted["ticket"], audit)
+        check("ticket retry returns original redemption, no second debit",
+              replay["status"] == "ALREADY_REDEEMED"
+              and replay["balance_credits"] == 9)
 
         # Expired challenge.
         ch2 = booth.challenge(fp, TICKET_SCOPE, "c" * 64, "10.0.0.1")
@@ -1345,6 +1373,7 @@ def self_test() -> int:
             t.join()
         check("concurrent ticket redeem: exactly one wins",
               results.count("REDEEMED") == 1
+              and results.count("ALREADY_REDEEMED") == 9
               and svc.balance(acct["api_key"])["balance_credits"] == 8)
 
         # Rotation kills outstanding tickets (kv claim).

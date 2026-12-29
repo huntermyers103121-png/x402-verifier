@@ -10,6 +10,7 @@
 import { build402Body, evaluateLedger, type VerifyBatch } from "./dual-rail-core.ts";
 export interface StripeRail { redeem(args: { batch: VerifyBatch; stripeIntentId: unknown; challengeToken: unknown }): Promise<{ status: number; body: Record<string, unknown> }>; beginAttempt(requestHash: string, auditSha256: string): { challengeToken: string; attemptId: string } | null | undefined; }
 import type { SettleResult } from "./x402.ts";
+import type { TicketRail } from "./ticket-rail.ts";
 
 export const PAY_TO = "0xFc005cd87526Cf0EB058F64eCB4E8c37E7c10e55";
 export const USDC_ASSET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -63,6 +64,10 @@ export async function handleVerifyLedger(args: {
   // Present only when the Stripe rail config is fully ready (fail-closed
   // when a Stripe rail is wired in). Absent/null => byte-identical x402-only 402.
   stripeRail?: StripeRail | null;
+  // Pattern B prepaid-credit ticket (Authorization: Bearer <ticket>).
+  // Present only when TICKET_RAIL_ENABLED + scoped redeem token are set.
+  ticket?: string | null;
+  ticketRail?: TicketRail | null;
 }): Promise<HandlerResult> {
   let batch: VerifyBatch | null = null;
   let result: ReturnType<typeof evaluateLedger> | null = null;
@@ -82,7 +87,7 @@ export async function handleVerifyLedger(args: {
   // Discovery probes must reach the 402 before body validation. A signed
   // payment or Stripe redemption still validates first, so nothing can be
   // charged for an invalid batch.
-  if (validationError && (args.paymentSignature || hasStripeFields)) {
+  if (validationError && (args.paymentSignature || hasStripeFields || args.ticket)) {
     return {
       status: 400,
       body: {
@@ -96,6 +101,47 @@ export async function handleVerifyLedger(args: {
   // PAYMENT-SIGNATURE wins over any Stripe fields in the body: a signed
   // x402 payment is unambiguous and must never be misrouted.
   if (!args.paymentSignature) {
+    if (args.ticket) {
+      if (!args.ticketRail) {
+        return { status: 503, body: { error: "rail_unavailable" }, headers: {} };
+      }
+      if (!result) {
+        return { status: 400, body: { error: "invalid_batch" }, headers: {} };
+      }
+      const redeemed = await args.ticketRail.redeem(args.ticket, result.audit_sha256);
+      if (!redeemed.ok) {
+        return {
+          status: redeemed.unknown ? 503 : redeemed.status === 402 ? 402 : 403,
+          body: {
+            error: redeemed.error ?? "ticket_redeem_failed",
+            ...(redeemed.unknown ? { settlement_unknown: true, retry_same_ticket: true } : {}),
+          },
+          headers: {},
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          batch_id: result.batch_id,
+          currency: result.currency,
+          is_balanced: result.is_balanced,
+          total_debit: result.total_debit,
+          total_credit: result.total_credit,
+          delta: result.delta,
+          audit_sha256: result.audit_sha256,
+          verified_at: (args.now ?? (() => new Date()))().toISOString(),
+          settlement: {
+            success: true,
+            rail: "prepaid-credit-ticket",
+            redemption_id: redeemed.redemptionId,
+            credits_spent: 1,
+            balance_credits: redeemed.balanceCredits,
+            already_redeemed: redeemed.alreadyRedeemed === true,
+          },
+        },
+        headers: {},
+      };
+    }
     const hasIntent = bodyObj.stripe_intent_id !== undefined;
     const hasToken = bodyObj.challenge_token !== undefined;
     if (hasIntent || hasToken) {
@@ -135,6 +181,21 @@ export async function handleVerifyLedger(args: {
       const rail = challenge.alternateRails[0] as Record<string, unknown>;
       rail.attempt_id = begun.attemptId;
       rail.stripe_pay_url = "/stripe-pay";
+    }
+    if (args.ticketRail && result) {
+      const rails = Array.isArray(challenge.alternateRails)
+        ? challenge.alternateRails
+        : [];
+      rails.push({
+        rail: "prepaid-credit-ticket",
+        scope: "verify-ledger:1",
+        credits: 1,
+        audit_sha256: result.audit_sha256,
+        challenge_url: `${args.ticketRail.creditsUrl}/v1/tickets/challenge`,
+        exchange_url: `${args.ticketRail.creditsUrl}/v1/tickets/exchange`,
+        redeem: "Re-POST this batch with Authorization: Bearer <ticket>",
+      });
+      challenge.alternateRails = rails;
     }
     return {
       status: 402,

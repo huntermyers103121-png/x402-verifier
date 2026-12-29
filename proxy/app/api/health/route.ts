@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { loadX402ProxyConfig } from "../../../lib/x402";
+import { loadTicketRail } from "../../../lib/ticket-rail";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,6 +32,7 @@ export async function GET() {
         sidecar_live_enabled: live,
         price_atomic_usdc: "500000",
         network: "eip155:8453",
+        ticket_rail_enabled: loadTicketRail() !== null,
       },
       { status: live ? 200 : 503, headers: { "Cache-Control": "no-store" } },
     );

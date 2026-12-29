@@ -92,3 +92,73 @@ test("ambiguity: 503 settlement_unknown freeze with key", async () => {
   assert.equal(r.body.settlement_unknown, true);
   assert.equal(r.body.idempotency_key, "k".repeat(64));
 });
+
+test("ticket: 402 advertises prepaid rail + audit hash when enabled", async () => {
+  const ticketRail = {
+    creditsUrl: "https://credits.example.com",
+    redeem: async () => ({ ok: true, status: 200, redemptionId: "red_1", balanceCredits: 9 }),
+  };
+  const r = await handleVerifyLedger({
+    body: BATCH, paymentSignature: null, resourceUrl: URL_,
+    settle: async () => [false, {}], ticketRail,
+  });
+  assert.equal(r.status, 402);
+  const rails = r.body.alternateRails as Record<string, unknown>[];
+  assert.equal(rails[0].rail, "prepaid-credit-ticket");
+  assert.match(String(rails[0].audit_sha256), /^[0-9a-f]{64}$/);
+  assert.equal((r.body.accepts as unknown[]).length, 1);
+});
+
+test("ticket: redeem success returns result, debit bound to audit hash", async () => {
+  let seenAudit = "";
+  const ticketRail = {
+    creditsUrl: "https://credits.example.com",
+    redeem: async (_t: string, audit: string) => {
+      seenAudit = audit;
+      return { ok: true, status: 200, redemptionId: "red_1", balanceCredits: 9 };
+    },
+  };
+  const r = await handleVerifyLedger({
+    body: BATCH, paymentSignature: null, resourceUrl: URL_,
+    settle: async () => [false, {}], ticket: "a.b.c", ticketRail,
+  });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.audit_sha256, seenAudit);
+  assert.equal((r.body.settlement as Record<string, unknown>).rail, "prepaid-credit-ticket");
+});
+
+test("ticket: rail disabled fails closed 503, x402 untouched", async () => {
+  const r = await handleVerifyLedger({
+    body: BATCH, paymentSignature: null, resourceUrl: URL_,
+    settle: async () => [false, {}], ticket: "a.b.c", ticketRail: null,
+  });
+  assert.equal(r.status, 503);
+});
+
+test("ticket: redeem unknown freezes 503 retry same ticket", async () => {
+  const ticketRail = {
+    creditsUrl: "https://credits.example.com",
+    redeem: async () => ({ ok: false, status: 503, error: "redeem_unknown", unknown: true }),
+  };
+  const r = await handleVerifyLedger({
+    body: BATCH, paymentSignature: null, resourceUrl: URL_,
+    settle: async () => [false, {}], ticket: "a.b.c", ticketRail,
+  });
+  assert.equal(r.status, 503);
+  assert.equal(r.body.retry_same_ticket, true);
+});
+
+test("ticket: invalid batch never redeems", async () => {
+  let calls = 0;
+  const ticketRail = {
+    creditsUrl: "https://credits.example.com",
+    redeem: async () => { calls += 1; return { ok: true, status: 200 }; },
+  };
+  const bad = { batch_id: "b1", entries: [{ account: "cash", side: "debit", amount: "NaN" }] };
+  const r = await handleVerifyLedger({
+    body: bad, paymentSignature: null, resourceUrl: URL_,
+    settle: async () => [false, {}], ticket: "a.b.c", ticketRail,
+  });
+  assert.equal(r.status, 400);
+  assert.equal(calls, 0);
+});

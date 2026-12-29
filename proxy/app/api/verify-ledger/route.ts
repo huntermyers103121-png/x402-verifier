@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleVerifyLedger } from "../../../lib/handler";
 import { settleX402 } from "../../../lib/x402";
+import { loadTicketRail } from "../../../lib/ticket-rail";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -26,6 +27,11 @@ export async function POST(req: NextRequest) {
       paymentSignature: req.headers.get("payment-signature"),
       resourceUrl,
       settle: (sig, audit) => settleX402(sig, audit),
+      ticket: (() => {
+        const auth = req.headers.get("authorization") ?? "";
+        return auth.startsWith("Bearer ") ? auth.slice(7) : null;
+      })(),
+      ticketRail: loadTicketRail(),
     });
     return NextResponse.json(result.body, {
       status: result.status,
