@@ -1,0 +1,33 @@
+# Render blueprint. Secrets are entered in Render, never committed.
+services:
+  - type: web
+    name: nuance-voice-app
+    runtime: node
+    rootDir: nuance
+    plan: free
+    buildCommand: node --test test/server.test.mjs
+    startCommand: node server.mjs
+    healthCheckPath: /healthz
+    numInstances: 1
+    autoDeploy: false
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NUANCE_API_KEY
+        sync: false
+      - key: ADMIN_USERNAME
+        value: "hunter"
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: NUANCE_SYSTEM_PROMPT
+        sync: false
+      - key: NUANCE_PERSONA_ID
+        sync: false
+      - key: NUANCE_EXPRESSIVENESS
+        sync: false
+      - key: MAX_MINTS_PER_HOUR
+        value: "6"
+      - key: MAX_MINTS_PER_DAY
+        value: "20"

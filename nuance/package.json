@@ -1,0 +1,12 @@
+{
+  "engines": {
+    "node": ">=20.6"
+  },
+  "name": "nuance-voice-app",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/server.test.mjs"
+  },
+  "type": "module"
+}
