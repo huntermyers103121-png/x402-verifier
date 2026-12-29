@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: ledgerproof-paypal
+    runtime: python
+    plan: starter
+    region: oregon
+    rootDir: abs-v2
+    numInstances: 1
+    buildCommand: "python3 -m py_compile abs_v2_merged.py && python3 abs_v2_merged.py self-test"
+    startCommand: "python3 abs_v2_merged.py serve --addr 0.0.0.0:$PORT"
+    healthCheckPath: /health
+    autoDeploy: false
+    disk:
+      name: abs-v2-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: ABS_DB_PATH
+        value: /var/data/abs_v2.db
+      - key: ABS_LIVE_ENABLED
+        value: "false"
+      - key: ABS_I_UNDERSTAND_REAL_MONEY_MOVES
+        value: "false"
+      - key: PAYPAL_ENV
+        value: live
+      - key: PYTHON_VERSION
+        value: 3.12.7
