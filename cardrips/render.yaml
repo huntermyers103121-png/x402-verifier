@@ -1,0 +1,27 @@
+# Render blueprint for the play-money demo. Free plan, ephemeral SQLite
+# (reseeded on every start -- demo state resets when the service restarts).
+# No real money: DEMO_MODE=true, withdrawals disabled, no payment keys anywhere.
+services:
+  - type: web
+    name: cardrips-demo
+    runtime: python
+    plan: free
+    region: oregon
+    buildCommand: pip install -r requirements.txt
+    startCommand: python scripts/seed_demo.py && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    numInstances: 1
+    autoDeploy: false
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: DEMO_MODE
+        value: "true"
+      - key: WITHDRAWALS_ENABLED
+        value: "false"
+      - key: DATABASE_URL
+        value: "sqlite:///./cardrips.db"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_TOKEN
+        generateValue: true
